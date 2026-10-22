@@ -91,6 +91,39 @@ class PipelineConfig:
     page_range: str | None = None  # e.g. "1-5,9"
 
 
+# Page types the vision judge can answer with. Lives here rather than in vlm.py
+# so JudgeConfig can validate skip_types without a circular import.
+JUDGE_TYPES = ["content", "blank", "decorative", "scan_junk", "ad"]
+
+
+@dataclass
+class JudgeConfig:
+    """A general vision model that labels OCR-bound pages before OCR runs.
+
+    Covers, title pages and part dividers carry no information GLM-OCR could
+    add, so pages labelled with a skip type keep their native text instead.
+    Uses the host, port and keep_alive of the `ollama:` section.
+    """
+
+    # Empty means the judge is off.
+    model: str = ""
+    skip_types: list[str] = field(
+        default_factory=lambda: ["blank", "decorative", "scan_junk", "ad"]
+    )
+    # The judge only needs the page layout; a small image keeps it fast.
+    max_long_edge_px: int = 512
+    timeout_s: float = 60.0
+
+    def __post_init__(self) -> None:
+        unknown = set(self.skip_types) - set(JUDGE_TYPES)
+        if unknown:
+            raise ValueError(
+                f"unknown judge skip_types: {sorted(unknown)}; valid types are {JUDGE_TYPES}"
+            )
+        if "content" in self.skip_types:
+            raise ValueError("judge skip_types must not include 'content'")
+
+
 @dataclass
 class Config:
     ollama: OllamaConfig = field(default_factory=OllamaConfig)
@@ -98,6 +131,7 @@ class Config:
     router: RouterConfig = field(default_factory=RouterConfig)
     validation: ValidationConfig = field(default_factory=ValidationConfig)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
+    judge: JudgeConfig = field(default_factory=JudgeConfig)
     output_dir: str = "out"
     hardware_note: str = ""
 
@@ -147,7 +181,7 @@ class Config:
             return dc_type(**raw)
 
         top_known = {"ollama", "render", "router", "validation", "pipeline",
-                     "output_dir", "hardware_note"}
+                     "judge", "output_dir", "hardware_note"}
         unknown_top = set(data) - top_known
         if unknown_top:
             raise ValueError(f"unknown top-level config keys: {sorted(unknown_top)}")
@@ -158,6 +192,7 @@ class Config:
             router=build(RouterConfig, data.get("router")),
             validation=build(ValidationConfig, data.get("validation")),
             pipeline=build(PipelineConfig, data.get("pipeline")),
+            judge=build(JudgeConfig, data.get("judge")),
             output_dir=data.get("output_dir", "out"),
             hardware_note=data.get("hardware_note", ""),
         )

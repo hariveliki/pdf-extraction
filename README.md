@@ -127,6 +127,12 @@ worse:
   reads the page, the native text is kept for cross-checking
 - **no text and no images** → blank, skipped, costs nothing
 
+Optional vision judge (`judge.model`, off by default): before OCR, a general
+vision model such as `qwen3.8` labels every OCR-bound page. Pages labelled
+blank, decorative (covers, dividers), scan junk or ads are skipped and keep
+their native text. All pages are judged first, then OCRed, so Ollama swaps
+models once per document. If the judge fails, the page is OCRed as usual.
+
 Everything else is parsed exactly from the content stream. Docling's TableFormer
 handles table structure and multi-column reading order; if Docling is not
 installed, PyMuPDF's own table detection is used instead. Docling runs with
@@ -157,11 +163,11 @@ src/pdfx/
   router.py     per-page text-layer detection and routing
   render.py     rasterisation with a hard long-edge pixel cap
   native.py     Docling and PyMuPDF backends behind one interface
-  vlm.py        GLM-OCR client (retries, health check, both API shapes)
+  vlm.py        GLM-OCR client (retries, health check, both API shapes), vision judge
   validate.py   locale-aware number parsing and the cross-check
   pipeline.py   orchestration, per-page provenance, Markdown/JSON output
   cli.py        extract / batch / route / doctor
-tests/          89 tests, no network, no model — synthetic PDFs + a stand-in Ollama
+tests/          117 tests, no network, no model — synthetic PDFs + a stand-in Ollama
 ```
 
 ## Tests
@@ -170,7 +176,7 @@ tests/          89 tests, no network, no model — synthetic PDFs + a stand-in O
 make test
 ```
 
-89 tests, no network and no model required. Synthetic PDFs cover each routing
+117 tests, no network and no model required. Synthetic PDFs cover each routing
 branch (native, scanned, blank, mixed, corrupt text layer) and a stand-in Ollama
 covers the VLM path, including simulated 502s and retry behaviour. The pipeline
 tests assert the load-bearing behaviours directly: a page with a real text layer

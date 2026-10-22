@@ -133,3 +133,20 @@ def multi_page_pdf(tmp_path, native_pdf):
     doc.close()
     src.close()
     return path
+
+
+@pytest.fixture
+def two_scans_pdf(tmp_path, native_pdf):
+    """Two scanned pages, so per-page and batched model calls can be told apart."""
+    path = tmp_path / "two_scans.pdf"
+    src = pymupdf.open(native_pdf)
+    pix = src.load_page(0).get_pixmap(dpi=100)
+    src.close()
+
+    doc = pymupdf.open()
+    for _ in range(2):
+        page = doc.new_page(width=595, height=842)
+        page.insert_image(page.rect, pixmap=pix)
+    doc.save(path)
+    doc.close()
+    return path

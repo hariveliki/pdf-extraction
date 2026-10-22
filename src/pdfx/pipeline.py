@@ -3,12 +3,14 @@
     for each page:
         route  -> native text layer? scan? blank?
         native -> Docling/PyMuPDF, exact, no model call
-        scan   -> render -> GLM-OCR -> cross-check numbers deterministically
+        scan   -> (optional) vision judge: cover or divider? keep native text
+               -> render -> GLM-OCR -> cross-check numbers deterministically
     assemble -> Markdown with page markers + JSON with per-page provenance
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import time
@@ -32,7 +34,7 @@ from .validate import (
     tesseract_text,
     worst_severity,
 )
-from .vlm import TASK_TABLE, TASK_TEXT, GlmOcrClient, VLMResult
+from .vlm import TASK_TABLE, TASK_TEXT, GlmOcrClient, PageJudge, VLMError, VLMResult
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +46,8 @@ class PageResult:
     extractor: str = ""
     validation: PageValidation | None = None
     vlm: VLMResult | None = None
+    # The vision judge's verdict, or its error, when it ran on this page.
+    judge: dict[str, Any] | None = None
     duration_s: float = 0.0
     error: str = ""
 
@@ -60,6 +64,8 @@ class PageResult:
         }
         if self.vlm is not None:
             out["vlm"] = self.vlm.to_dict()
+        if self.judge is not None:
+            out["judge"] = self.judge
         if self.validation is not None:
             out["validation"] = self.validation.to_dict()
         if self.error:
@@ -141,6 +147,7 @@ class Pipeline:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.client = GlmOcrClient(cfg.ollama)
+        self.judge = PageJudge(cfg.ollama, cfg.judge) if cfg.judge.model else None
 
     # ---- per-page work ----------------------------------------------------
 
@@ -197,6 +204,30 @@ class Pipeline:
         result.duration_s = time.monotonic() - started
         return result
 
+    def _judge_page(self, route: PageRoute, doc: pymupdf.Document) -> dict[str, Any]:
+        """Ask the vision judge about one page; never raises."""
+        render_cfg = dataclasses.replace(
+            self.cfg.render, max_long_edge_px=self.cfg.judge.max_long_edge_px
+        )
+        rendered = render_page(doc.load_page(route.page_index), route.page_index, render_cfg)
+        try:
+            return self.judge.judge(rendered.base64_png).to_dict()
+        except VLMError as exc:
+            log.warning("page %d: vision judge failed, OCR instead: %s", route.page_number, exc)
+            return {"error": str(exc), "model": self.cfg.judge.model}
+
+    def _skip_judged(self, route: PageRoute, verdict: dict[str, Any]) -> PageResult:
+        route.decision = Decision.SKIP
+        route.reason = (
+            f"vision judge ({verdict['model']}) labelled the page '{verdict['type']}'"
+        )
+        return PageResult(
+            route=route,
+            markdown=route.native_text.strip(),
+            extractor="native_text",
+            validation=skipped(route.page_index, f"not OCRed: {route.reason}"),
+        )
+
     def _cross_check(
         self, route: PageRoute, vlm_markdown: str, png_bytes: bytes
     ) -> PageValidation:
@@ -244,6 +275,8 @@ class Pipeline:
             if needs_vlm:
                 # Fail before doing any work if the model server is not ready.
                 self.client.health_check()
+                if self.judge:
+                    self.judge.health_check()
 
             backend = build_native_backend(
                 doc, str(pdf_path), self.cfg.pipeline.native_backend
@@ -257,6 +290,17 @@ class Pipeline:
 
             for route in native_routes:
                 results.append(self._extract_native(route, backend))
+
+            # Judge every OCR-bound page before OCR starts, so Ollama swaps
+            # between the two models once per document, not once per page.
+            verdicts: dict[int, dict[str, Any]] = {}
+            if self.judge:
+                verdicts = {r.page_index: self._judge_page(r, doc) for r in vlm_routes}
+                for route in vlm_routes:
+                    verdict = verdicts[route.page_index]
+                    if verdict.get("type") in self.cfg.judge.skip_types:
+                        results.append(self._skip_judged(route, verdict))
+                vlm_routes = [r for r in vlm_routes if r.decision is Decision.PARSE_VLM]
 
             # Ollama serialises per model, so concurrency above 1-2 mostly buys
             # memory pressure. It is configurable because vLLM would benefit.
@@ -284,6 +328,8 @@ class Pipeline:
                     )
                 )
 
+            for result in results:
+                result.judge = verdicts.get(result.route.page_index)
             results.sort(key=lambda r: r.route.page_index)
 
             return DocumentResult(
@@ -306,6 +352,7 @@ class Pipeline:
     def _config_provenance(self, backend_name: str) -> dict[str, Any]:
         return {
             "model": self.cfg.ollama.model,
+            "judge_model": self.cfg.judge.model,
             "api_mode": self.cfg.ollama.api_mode,
             "endpoint": self.cfg.ollama.base_url,
             "native_backend": backend_name,

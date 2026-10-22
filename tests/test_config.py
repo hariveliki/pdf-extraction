@@ -64,3 +64,32 @@ def test_the_generated_config_example_is_valid(tmp_path):
     assert example.exists(), "config.example.yaml is missing"
     cfg = Config.load(example)
     assert cfg.ollama.model.startswith("glm-ocr")
+
+
+# ---- vision judge ----------------------------------------------------------
+
+
+def test_the_judge_is_off_by_default():
+    cfg = Config()
+    assert cfg.judge.model == ""
+    assert cfg.judge.skip_types == ["blank", "decorative", "scan_junk", "ad"]
+
+
+def test_the_judge_section_loads_from_a_dict():
+    cfg = Config.from_dict(
+        {"judge": {"model": "qwen3.8:latest", "skip_types": ["blank"], "max_long_edge_px": 384}}
+    )
+    assert cfg.judge.model == "qwen3.8:latest"
+    assert cfg.judge.skip_types == ["blank"]
+    assert cfg.judge.max_long_edge_px == 384
+    assert cfg.to_dict()["judge"]["model"] == "qwen3.8:latest"
+
+
+def test_an_unknown_skip_type_is_rejected():
+    with pytest.raises(ValueError, match="unknown judge skip_types"):
+        Config.from_dict({"judge": {"skip_types": ["cover"]}})
+
+
+def test_content_pages_can_never_be_skipped():
+    with pytest.raises(ValueError, match="content"):
+        Config.from_dict({"judge": {"skip_types": ["blank", "content"]}})

@@ -11,6 +11,7 @@ from pdfx.config import Config, RenderConfig, parse_page_range
 from pdfx.native import PyMuPDFBackend
 from pdfx.pipeline import Pipeline, write_outputs
 from pdfx.render import render_page
+from pdfx.router import Decision
 from pdfx.validate import FindingKind, Severity
 
 from .mock_ollama import MockOllama
@@ -288,3 +289,140 @@ def test_unknown_backend_preference_is_rejected(native_pdf):
             build_native_backend(doc, str(native_pdf), "tesseract")
     finally:
         doc.close()
+
+
+# ---- vision judge ----------------------------------------------------------
+
+
+def _judge_config(port: int, tmp_path) -> Config:
+    cfg = _config(port, tmp_path)
+    cfg.judge.model = "qwen3.8:latest"
+    return cfg
+
+
+def _judge_says(page_type: str):
+    """Answer the judge's chat request with `page_type`, OCR with CLEAN_OUTPUT."""
+    def responder(payload: dict) -> str:
+        if "format" in payload:
+            return json.dumps({"type": page_type})
+        return CLEAN_OUTPUT
+    return responder
+
+
+MODELS = ["glm-ocr:latest", "qwen3.8:latest"]
+
+
+def test_a_page_the_judge_calls_decorative_is_skipped_and_keeps_its_text(
+    mixed_pdf, tmp_path
+):
+    with MockOllama(responder=_judge_says("decorative"), models=MODELS) as srv:
+        result = Pipeline(_judge_config(srv.port, tmp_path)).run(mixed_pdf)
+
+    page = result.pages[0]
+    assert srv.paths == ["/api/chat"], "a skipped page must not be OCRed"
+    assert page.route.decision is Decision.SKIP
+    assert "qwen3.8:latest" in page.route.reason and "'decorative'" in page.route.reason
+    assert page.extractor == "native_text"
+    assert not page.validation.checked and page.validation.note
+    assert result.failed_pages == []
+    assert result.skipped_pages == 1 and result.vlm_pages == 0
+    assert "CTE AG" in result.to_markdown()
+
+    data = result.to_json()
+    assert data["pages"][0]["judge"]["type"] == "decorative"
+    assert data["pages"][0]["judge"]["model"] == "qwen3.8:latest"
+    assert data["config"]["judge_model"] == "qwen3.8:latest"
+
+
+def test_a_page_the_judge_calls_content_is_ocred(scanned_pdf, tmp_path):
+    with MockOllama(responder=_judge_says("content"), models=MODELS) as srv:
+        result = Pipeline(_judge_config(srv.port, tmp_path)).run(scanned_pdf)
+
+    page = result.pages[0]
+    assert srv.paths == ["/api/chat", "/api/generate"]
+    assert page.vlm is not None
+    assert "Measurement Report" in page.markdown
+    assert page.to_dict()["judge"]["type"] == "content"
+
+
+def test_a_judge_http_error_falls_back_to_ocr(scanned_pdf, tmp_path):
+    # The judge's single attempt gets the 502; OCR afterwards succeeds.
+    with MockOllama(response_text=CLEAN_OUTPUT, fail_times=1, models=MODELS) as srv:
+        result = Pipeline(_judge_config(srv.port, tmp_path)).run(scanned_pdf)
+
+    page = result.pages[0]
+    assert srv.paths == ["/api/chat", "/api/generate"]
+    assert page.vlm is not None
+    assert result.failed_pages == [], "a failed judgement is not a failed page"
+    judge = page.to_dict()["judge"]
+    assert "502" in judge["error"]
+    assert judge["model"] == "qwen3.8:latest"
+
+
+@pytest.mark.parametrize("answer", ["not json", '{"type": "cover"}'])
+def test_an_unusable_judge_answer_falls_back_to_ocr(answer, scanned_pdf, tmp_path):
+    def responder(payload: dict) -> str:
+        return answer if "format" in payload else CLEAN_OUTPUT
+
+    with MockOllama(responder=responder, models=MODELS) as srv:
+        result = Pipeline(_judge_config(srv.port, tmp_path)).run(scanned_pdf)
+
+    assert srv.paths == ["/api/chat", "/api/generate"]
+    assert result.pages[0].vlm is not None
+    assert "error" in result.pages[0].to_dict()["judge"]
+
+
+def test_with_the_judge_off_no_chat_request_is_made(multi_page_pdf, tmp_path):
+    with MockOllama(response_text=CLEAN_OUTPUT) as srv:
+        result = Pipeline(_config(srv.port, tmp_path)).run(multi_page_pdf)
+
+    assert "/api/chat" not in srv.paths
+    assert all("judge" not in p.to_dict() for p in result.pages)
+
+
+def test_a_missing_judge_model_fails_before_any_page_is_processed(scanned_pdf, tmp_path):
+    from pdfx.vlm import VLMUnavailable
+
+    with MockOllama(model="glm-ocr:latest") as srv:
+        with pytest.raises(VLMUnavailable, match="ollama pull qwen3.8:latest"):
+            Pipeline(_judge_config(srv.port, tmp_path)).run(scanned_pdf)
+
+    assert srv.requests == []
+
+
+def test_every_page_is_judged_before_the_first_ocr_request(two_scans_pdf, tmp_path):
+    """Ollama then swaps models once per document instead of once per page."""
+    with MockOllama(responder=_judge_says("content"), models=MODELS) as srv:
+        Pipeline(_judge_config(srv.port, tmp_path)).run(two_scans_pdf)
+
+    assert srv.paths == ["/api/chat", "/api/chat", "/api/generate", "/api/generate"]
+
+
+def test_the_judge_image_uses_its_own_long_edge_cap(scanned_pdf, tmp_path):
+    import base64
+    import io
+
+    from PIL import Image
+
+    with MockOllama(responder=_judge_says("content"), models=MODELS) as srv:
+        Pipeline(_judge_config(srv.port, tmp_path)).run(scanned_pdf)
+
+    def long_edge(b64: str) -> int:
+        return max(Image.open(io.BytesIO(base64.b64decode(b64))).size)
+
+    # render_page rounds the DPI, so the cap can overshoot by a few pixels.
+    assert long_edge(srv.requests[0]["messages"][0]["images"][0]) < 530
+    assert long_edge(srv.requests[1]["images"][0]) > 1000
+
+
+def test_a_dropped_judge_connection_falls_back_to_ocr(scanned_pdf, tmp_path):
+    def responder(payload: dict) -> str:
+        if "format" in payload:
+            raise RuntimeError("mock closes the socket without a reply")
+        return CLEAN_OUTPUT
+
+    with MockOllama(responder=responder, models=MODELS) as srv:
+        result = Pipeline(_judge_config(srv.port, tmp_path)).run(scanned_pdf)
+
+    assert result.pages[0].vlm is not None
+    assert "error" in result.pages[0].to_dict()["judge"]

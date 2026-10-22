@@ -6,8 +6,16 @@ import base64
 
 import pytest
 
-from pdfx.config import OllamaConfig
-from pdfx.vlm import TASK_TABLE, GlmOcrClient, VLMError, VLMUnavailable
+from pdfx.config import JudgeConfig, OllamaConfig
+from pdfx.vlm import (
+    JUDGE_PROMPT,
+    JUDGE_SCHEMA,
+    TASK_TABLE,
+    GlmOcrClient,
+    PageJudge,
+    VLMError,
+    VLMUnavailable,
+)
 
 from .mock_ollama import MockOllama
 
@@ -99,3 +107,72 @@ def test_unknown_api_mode_is_rejected():
         client = GlmOcrClient(_cfg(srv.port, api_mode="grpc"))
         with pytest.raises(ValueError, match="unknown api_mode"):
             client.recognise(IMAGE_B64)
+
+
+# ---- vision judge ----------------------------------------------------------
+
+
+def _judge(port: int, model: str = "qwen3.8:latest") -> PageJudge:
+    return PageJudge(_cfg(port, keep_alive="7m"), JudgeConfig(model=model))
+
+
+def test_judge_returns_the_page_type():
+    with MockOllama(response_text='{"type": "decorative"}') as srv:
+        result = _judge(srv.port).judge(IMAGE_B64)
+
+    assert result.type == "decorative"
+    assert result.model == "qwen3.8:latest"
+    assert result.latency_s >= 0
+
+
+def test_judge_sends_the_spike_payload_to_the_chat_endpoint():
+    """The prompt, schema and options were proven against the real model."""
+    with MockOllama(response_text='{"type": "content"}') as srv:
+        _judge(srv.port).judge(IMAGE_B64)
+
+    assert srv.paths == ["/api/chat"]
+    sent = srv.requests[0]
+    assert sent["model"] == "qwen3.8:latest"
+    assert sent["stream"] is False
+    assert sent["think"] is False
+    assert sent["format"] == JUDGE_SCHEMA
+    assert sent["keep_alive"] == "7m"
+    assert sent["options"] == {"temperature": 0, "num_predict": 32}
+    assert sent["messages"] == [
+        {"role": "user", "content": JUDGE_PROMPT, "images": [IMAGE_B64]}
+    ]
+
+
+def test_judge_uses_chat_even_in_openai_mode():
+    with MockOllama(response_text='{"type": "blank"}') as srv:
+        judge = PageJudge(_cfg(srv.port, api_mode="openai"), JudgeConfig(model="qwen3.8"))
+        assert judge.judge(IMAGE_B64).type == "blank"
+    assert srv.paths == ["/api/chat"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["not json", '{"type": "cover"}', '["decorative"]', '"decorative"', '{"kind": "ad"}'],
+)
+def test_judge_rejects_an_unusable_answer(answer):
+    with MockOllama(response_text=answer) as srv:
+        with pytest.raises(VLMError, match="judge"):
+            _judge(srv.port).judge(IMAGE_B64)
+
+
+def test_judge_makes_one_attempt_and_raises_on_http_error():
+    with MockOllama(status=500) as srv:
+        with pytest.raises(VLMError, match="HTTP 500"):
+            _judge(srv.port).judge(IMAGE_B64)
+    assert len(srv.requests) == 1
+
+
+def test_judge_health_check_names_the_missing_model():
+    with MockOllama(model="glm-ocr:latest") as srv:
+        with pytest.raises(VLMUnavailable, match="ollama pull qwen3.8"):
+            _judge(srv.port, model="qwen3.8").health_check()
+
+
+def test_judge_health_check_accepts_an_untagged_model_name():
+    with MockOllama(models=["glm-ocr:latest", "qwen3.8:latest"]) as srv:
+        _judge(srv.port, model="qwen3.8").health_check()

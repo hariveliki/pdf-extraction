@@ -21,7 +21,7 @@ from .native import docling_available
 from .pipeline import Pipeline, write_outputs
 from .router import Decision
 from .validate import Severity, severity_at_least
-from .vlm import GlmOcrClient, VLMError
+from .vlm import GlmOcrClient, PageJudge, VLMError
 
 EXIT_OK = 0
 EXIT_VALIDATION = 2
@@ -109,7 +109,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         print(f"\n{pdf.name}  ({result.page_count} pages, {result.duration_s:.1f}s)")
         print(
             f"  routing:    {result.native_pages} native, "
-            f"{result.vlm_pages} via GLM-OCR, {result.skipped_pages} blank"
+            f"{result.vlm_pages} via GLM-OCR, {result.skipped_pages} skipped"
         )
 
         checked = [p for p in result.pages if p.validation and p.validation.checked]
@@ -216,6 +216,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except VLMError as exc:
         print(f"  ollama/model:     NOT READY\n                    {exc}")
         ok = False
+
+    if cfg.judge.model:
+        try:
+            PageJudge(cfg.ollama, cfg.judge).health_check()
+            print(f"  judge model:      {cfg.judge.model} installed")
+        except VLMError as exc:
+            print(f"  judge model:      NOT READY\n                    {exc}")
+            ok = False
 
     if cfg.validation.tesseract_fallback:
         from .validate import tesseract_text

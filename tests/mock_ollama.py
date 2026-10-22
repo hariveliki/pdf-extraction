@@ -1,6 +1,6 @@
 """A stand-in Ollama for tests.
 
-Serves /api/tags and /api/generate on a free port. The canned reply is
+Serves /api/tags, /api/generate and /api/chat on a free port. The canned reply is
 configurable so the suite can simulate the failure mode this pipeline exists to
 catch: fluent output with a corrupted figure.
 """
@@ -21,13 +21,18 @@ class MockOllama:
         status: int = 200,
         fail_times: int = 0,
         responder: Callable[[dict], str] | None = None,
+        models: list[str] | None = None,
     ):
         self.response_text = response_text
         self.model = model
+        # Installed models listed by /api/tags; defaults to just `model`.
+        self.models = models or [model]
         self.status = status
         self.fail_times = fail_times
         self.responder = responder
         self.requests: list[dict] = []
+        # Request paths, in the same order as `requests`.
+        self.paths: list[str] = []
         self._server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -53,7 +58,7 @@ class MockOllama:
 
             def do_GET(self):
                 if self.path == "/api/tags":
-                    self._send(200, {"models": [{"name": outer.model}]})
+                    self._send(200, {"models": [{"name": m} for m in outer.models]})
                 else:
                     self._send(404, {"error": "not found"})
 
@@ -61,6 +66,7 @@ class MockOllama:
                 length = int(self.headers.get("Content-Length", 0))
                 payload = json.loads(self.rfile.read(length) or b"{}")
                 outer.requests.append(payload)
+                outer.paths.append(self.path)
 
                 if outer.fail_times > 0:
                     outer.fail_times -= 1
@@ -81,6 +87,12 @@ class MockOllama:
                         "response": text,
                         "done": True,
                         "eval_count": len(text.split()),
+                    })
+                elif self.path == "/api/chat":
+                    self._send(200, {
+                        "message": {"role": "assistant", "content": text},
+                        "done": True,
+                        "done_reason": "stop",
                     })
                 elif self.path == "/v1/chat/completions":
                     self._send(200, {

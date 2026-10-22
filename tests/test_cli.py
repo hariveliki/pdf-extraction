@@ -56,3 +56,39 @@ def test_extract_leaves_files_in_place(native_pdf, cfg_file, tmp_path):
     assert main(["-c", str(cfg_file), "extract", str(native_pdf),
                  "-o", str(tmp_path / "out")]) == 0
     assert native_pdf.exists()
+
+
+def test_extract_summary_calls_skipped_pages_skipped(blank_pdf, cfg_file, tmp_path, capsys):
+    # A page the vision judge skipped is not blank, so the summary must not say so.
+    main(["-c", str(cfg_file), "extract", str(blank_pdf), "-o", str(tmp_path / "out")])
+    assert "1 skipped" in capsys.readouterr().out
+
+
+def test_doctor_reports_a_missing_judge_model(tmp_path, capsys):
+    from .mock_ollama import MockOllama
+
+    with MockOllama(model="glm-ocr:latest") as srv:
+        path = tmp_path / "config.yaml"
+        path.write_text(
+            f"ollama:\n  port: {srv.port}\npipeline:\n  native_backend: pymupdf\n"
+            "judge:\n  model: qwen3.8\n"
+        )
+        code = main(["-c", str(path), "doctor"])
+
+    out = capsys.readouterr().out
+    assert code != 0
+    assert "judge model" in out and "ollama pull qwen3.8" in out
+
+
+def test_doctor_reports_an_installed_judge_model(tmp_path, capsys):
+    from .mock_ollama import MockOllama
+
+    with MockOllama(models=["glm-ocr:latest", "qwen3.8:latest"]) as srv:
+        path = tmp_path / "config.yaml"
+        path.write_text(
+            f"ollama:\n  port: {srv.port}\npipeline:\n  native_backend: pymupdf\n"
+            "judge:\n  model: qwen3.8\n"
+        )
+        main(["-c", str(path), "doctor"])
+
+    assert "qwen3.8 installed" in capsys.readouterr().out

@@ -11,6 +11,8 @@ Only stdlib HTTP is used, so the core install stays at three dependencies.
 
 from __future__ import annotations
 
+import dataclasses
+import http.client
 import json
 import time
 import urllib.error
@@ -18,13 +20,28 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-from .config import OllamaConfig
+from .config import JUDGE_TYPES, JudgeConfig, OllamaConfig
 
 # GLM-OCR is prompted with a task prefix rather than free-form instructions.
 TASK_TEXT = "Text Recognition"
 TASK_TABLE = "Table Recognition"
 TASK_FIGURE = "Figure Recognition"
 VALID_TASKS = {TASK_TEXT, TASK_TABLE, TASK_FIGURE}
+
+# The vision judge's prompt and answer schema, measured against qwen3.8 on
+# real pages. Change them only together with a new measurement.
+JUDGE_PROMPT = """Label this PDF page with exactly one type.
+- content: any information a reader needs: body text, headings with text, tables, charts, figures, diagrams, equations, code, table of contents, index, bibliography.
+- blank: empty, "intentionally left blank", or only a page number or running header.
+- decorative: cover art, a full-page photo or illustration without data, or a divider page showing only a title or part heading.
+- scan_junk: scanner separator sheet, colour calibration target, or fax cover sheet.
+- ad: advertisement or publisher catalogue.
+If unsure, answer content."""
+JUDGE_SCHEMA = {
+    "type": "object",
+    "properties": {"type": {"type": "string", "enum": JUDGE_TYPES}},
+    "required": ["type"],
+}
 
 
 class VLMError(RuntimeError):
@@ -223,3 +240,67 @@ class GlmOcrClient:
             f"page {page_index + 1}: {self.cfg.retries} attempt(s) against {url} "
             f"failed; last error: {last_exc}"
         )
+
+
+@dataclass
+class JudgeResult:
+    type: str
+    model: str
+    latency_s: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"type": self.type, "model": self.model, "latency_s": round(self.latency_s, 2)}
+
+
+class PageJudge:
+    """Asks a general vision model what kind of page an image shows.
+
+    Always uses Ollama's /api/chat, whatever `ollama.api_mode` says: the
+    structured `format` answer is an Ollama feature. One attempt, no retries;
+    a failed judgement just means the page is OCRed as before.
+    """
+
+    def __init__(self, ollama_cfg: OllamaConfig, judge_cfg: JudgeConfig):
+        self.ollama_cfg = ollama_cfg
+        self.cfg = judge_cfg
+
+    def health_check(self) -> None:
+        # Same server, same matching rule as GLM-OCR, different model.
+        GlmOcrClient(dataclasses.replace(self.ollama_cfg, model=self.cfg.model)).health_check()
+
+    def judge(self, image_b64: str) -> JudgeResult:
+        url = f"{self.ollama_cfg.base_url}/api/chat"
+        payload = {
+            "model": self.cfg.model,
+            "stream": False,
+            "think": False,
+            "format": JUDGE_SCHEMA,
+            "keep_alive": self.ollama_cfg.keep_alive,
+            "options": {"temperature": 0, "num_predict": 32},
+            "messages": [{"role": "user", "content": JUDGE_PROMPT, "images": [image_b64]}],
+        }
+        started = time.monotonic()
+        try:
+            data = _post_json(url, payload, timeout=self.cfg.timeout_s)
+        except (OSError, http.client.HTTPException) as exc:
+            # A dropped connection (e.g. during a model swap) slips past
+            # _post_json; it must not abort the document.
+            raise VLMError(f"judge request to {url} failed: {exc!r}") from exc
+        return JudgeResult(
+            type=_parse_judge_answer(data),
+            model=self.cfg.model,
+            latency_s=time.monotonic() - started,
+        )
+
+
+def _parse_judge_answer(data: dict[str, Any]) -> str:
+    """Return the page type from an /api/chat response, or raise VLMError."""
+    content = (data.get("message") or {}).get("content") or ""
+    try:
+        answer = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise VLMError(f"judge answer is not JSON: {content[:200]!r}") from exc
+    page_type = answer.get("type") if isinstance(answer, dict) else None
+    if page_type not in JUDGE_TYPES:
+        raise VLMError(f"judge answer has no valid type: {content[:200]!r}")
+    return page_type

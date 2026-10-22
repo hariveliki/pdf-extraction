@@ -63,4 +63,17 @@ pipeline:
   table_prompt_for_table_pages: false
   # page_range: "1-5,9"
 
+judge:
+  # Optional vision judge. Before OCR, a general vision model labels each
+  # OCR-bound page; covers, dividers and blank pages keep their native text
+  # instead of being OCRed. Uses the ollama host, port and keep_alive above.
+  # Empty model means off. qwen3.8 at 512 px measured ~5 s/page.
+  model: ""
+  # Labels whose pages are skipped. "content" can never be skipped.
+  skip_types: [blank, decorative, scan_junk, ad]
+  # Long-edge cap for the judge image; other render settings apply as above.
+  max_long_edge_px: 512
+  # One attempt, no retries. On failure the page is OCRed as usual.
+  timeout_s: 60.0
+
 output_dir: out
