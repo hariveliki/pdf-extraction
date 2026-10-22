@@ -109,6 +109,8 @@ class DoclingBackend:
         self.pdf_path = pdf_path
         self.document_timeout_s = document_timeout_s
         self._document = None
+        self._pages: dict[int, str] | None = None
+        self._split_ok = False
 
     def _convert(self):
         if self._document is not None:
@@ -133,10 +135,35 @@ class DoclingBackend:
         self._document = result.document
         return self._document
 
+    def _split_pages(self, doc) -> dict[int, str] | None:
+        """Serialise once and split on page breaks.
+
+        export_to_markdown(page_no=N) walks the whole document on every call,
+        so per-page export is quadratic: ~13 min on a 1300-page book. One
+        export with a page-break marker is linear. Docling emits no marker for
+        a page whose items carry no text, which shifts every later piece, so
+        if the piece count disagrees with the pages that have items we return
+        None and the caller exports page by page.
+        """
+        marker = "\x00PAGEBREAK\x00"
+        pieces = doc.export_to_markdown(page_break_placeholder=marker).split(marker)
+        pages = sorted(
+            {pr.page_no for item, _ in doc.iterate_items() for pr in getattr(item, "prov", [])}
+        )
+        if len(pieces) != len(pages):
+            return None
+        return {page: piece.strip() for page, piece in zip(pages, pieces)}
+
     def page_markdown(self, page_index: int) -> str:
         doc = self._convert()
+        if self._pages is None:
+            self._pages = self._split_pages(doc) or {}
+            self._split_ok = bool(self._pages)
         # Docling page numbers are 1-based.
-        return (doc.export_to_markdown(page_no=page_index + 1) or "").strip()
+        page_no = page_index + 1
+        if self._split_ok:
+            return self._pages.get(page_no, "")
+        return (doc.export_to_markdown(page_no=page_no) or "").strip()
 
 
 def build_native_backend(
