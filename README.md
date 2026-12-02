@@ -203,6 +203,13 @@ severity finding.
 
 ## Sources
 
+Papers:
+
+- Duan et al., [GLM-OCR Technical Report](https://arxiv.org/abs/2603.10910), arXiv:2603.10910, 2026 — the OCR model: 0.4B CogViT encoder, 0.5B GLM decoder, multi-token prediction
+- Auer et al., [Docling Technical Report](https://arxiv.org/abs/2408.09869), arXiv:2408.09869, 2024 — layout analysis (DocLayNet) and table structure (TableFormer)
+
+Code and model pages:
+
 - [GLM-OCR on Ollama](https://ollama.com/library/glm-ocr) — model tags and sizes
 - [GLM-OCR Ollama deployment guide](https://github.com/zai-org/GLM-OCR/blob/main/examples/ollama-deploy/README.md) — the `/api/generate` recommendation
 - [GLM-OCR](https://github.com/zai-org/GLM-OCR) — 0.9B, 94.62 on OmniDocBench V1.5
